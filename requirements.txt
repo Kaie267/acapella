@@ -1,0 +1,6 @@
+numpy
+onnxruntime-directml
+av
+soundfile
+tkinterdnd2
+certifi
