@@ -23,6 +23,12 @@ MODELS = {
         "file": "bs_roformer_317.onnx",
         "url": "https://github.com/Kaie267/acapella/releases/download/modele/bs_roformer_317.onnx",
     },
+    # Ten sam model w połowicznej precyzji (fp16) – 2× mniejszy i szybszy na karcie graficznej.
+    "roformer16": {
+        "label": "Najlepsza jakość (BS-Roformer, karta)",
+        "file": "bs_roformer_317_fp16.onnx",
+        "url": "https://github.com/Kaie267/acapella/releases/download/modele/bs_roformer_317_fp16.onnx",
+    },
     # MDX-Net Voc_FT – starszy, ale dużo szybszy.
     "mdx": {
         "label": "Szybko (MDX-Net)",
@@ -143,10 +149,9 @@ def istft(spec, n_fft, hop, length):
     return out[:, pad:pad + length]
 
 
-def overlap_add(mix, chunk, overlap, fn, progress=None, cancel=None):
-    """Dzieli utwór na zachodzące na siebie kawałki i łączy je płynnym przenikaniem."""
-    step = chunk // overlap
-    border = chunk - step
+def overlap_add(mix, chunk, border, fn, progress=None, cancel=None):
+    """Dzieli utwór na kawałki zachodzące na siebie o `border` próbek i łączy je płynnym przenikaniem."""
+    step = chunk - border
     n = mix.shape[1]
     mode = "reflect" if n > border + 1 else "constant"
     mixp = np.pad(mix, ((0, 0), (border, border)), mode=mode)
@@ -178,31 +183,112 @@ def overlap_add(mix, chunk, overlap, fn, progress=None, cancel=None):
     return (res / cnt)[:, border:border + n]
 
 
-# ---------------------------------------------------------------- sesja ONNX
+# ---------------------------------------------------------------- karta graficzna
 
-def _session(path):
+def log(msg):
+    try:
+        with open(os.path.join(app_dir(), "log.txt"), "a", encoding="utf-8") as f:
+            f.write(msg.rstrip() + "\n")
+    except Exception:
+        pass
+
+
+def list_gpus():
+    """Lista kart graficznych (indeks DXGI, nazwa, pamięć MB). Tylko Windows."""
+    if sys.platform != "win32":
+        return []
+    import ctypes
+    from ctypes import wintypes
+
+    class LUID(ctypes.Structure):
+        _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", wintypes.LONG)]
+
+    class DESC1(ctypes.Structure):
+        _fields_ = [("Description", ctypes.c_wchar * 128), ("VendorId", ctypes.c_uint),
+                    ("DeviceId", ctypes.c_uint), ("SubSysId", ctypes.c_uint), ("Revision", ctypes.c_uint),
+                    ("DedicatedVideoMemory", ctypes.c_size_t), ("DedicatedSystemMemory", ctypes.c_size_t),
+                    ("SharedSystemMemory", ctypes.c_size_t), ("AdapterLuid", LUID), ("Flags", ctypes.c_uint)]
+
+    class GUID(ctypes.Structure):
+        _fields_ = [("a", ctypes.c_uint32), ("b", ctypes.c_uint16), ("c", ctypes.c_uint16), ("d", ctypes.c_ubyte * 8)]
+
+    iid = GUID(0x770AAE78, 0xF26F, 0x4DBA, (ctypes.c_ubyte * 8)(0xA8, 0x29, 0x25, 0x3C, 0x83, 0xD1, 0xB3, 0x87))
+    factory = ctypes.c_void_p()
+    if ctypes.windll.dxgi.CreateDXGIFactory1(ctypes.byref(iid), ctypes.byref(factory)) != 0:
+        return []
+
+    def method(obj, index, *argtypes):
+        vtbl = ctypes.cast(obj, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+        return ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, *argtypes)(vtbl[index])
+
+    gpus = []
+    i = 0
+    while i < 16:
+        adapter = ctypes.c_void_p()
+        if method(factory, 12, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p))(factory, i, ctypes.byref(adapter)) != 0:
+            break
+        d = DESC1()
+        method(adapter, 10, ctypes.POINTER(DESC1))(adapter, ctypes.byref(d))
+        method(adapter, 2)(adapter)  # Release
+        if not d.Flags & 2:  # pomijamy programowy "Microsoft Basic Render Driver"
+            gpus.append((i, d.Description, d.DedicatedVideoMemory // (1 << 20)))
+        i += 1
+    method(factory, 2)(factory)
+    return gpus
+
+
+def best_gpu():
+    """Najmocniejsza karta (najwięcej własnej pamięci) – na laptopach to RTX, a nie zintegrowana."""
+    try:
+        gpus = list_gpus()
+    except Exception as ex:
+        log(f"list_gpus: {ex!r}")
+        return None
+    log("Karty: " + "; ".join(f"[{i}] {n} {m} MB" for i, n, m in gpus))
+    gpus = [g for g in gpus if g[2] >= 1500]
+    return max(gpus, key=lambda g: g[2]) if gpus else None
+
+
+def gpu_available():
+    import onnxruntime as ort
+    return "DmlExecutionProvider" in ort.get_available_providers() and best_gpu() is not None
+
+
+def _opts(cpu=False):
+    import onnxruntime as ort
+    o = ort.SessionOptions()
+    o.log_severity_level = 3
+    o.enable_mem_pattern = False
+    o.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    if cpu:
+        o.enable_cpu_mem_arena = False
+    return o
+
+
+def _session(path, test_input=None):
+    """Zwraca (sesja, nazwa_urządzenia). Najpierw mocna karta, potem procesor."""
     import onnxruntime as ort
 
-    available = ort.get_available_providers()
     tries = []
-    if "DmlExecutionProvider" in available:
-        tries.append(["DmlExecutionProvider", "CPUExecutionProvider"])
-    if "CUDAExecutionProvider" in available:
-        tries.append(["CUDAExecutionProvider", "CPUExecutionProvider"])
-    tries.append(["CPUExecutionProvider"])
-    for providers in tries:
-        opts = ort.SessionOptions()
-        opts.log_severity_level = 3
-        opts.enable_mem_pattern = False
-        opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-        if providers[0] == "CPUExecutionProvider":
-            opts.enable_cpu_mem_arena = False
+    if "DmlExecutionProvider" in ort.get_available_providers():
+        g = best_gpu()
+        if g:
+            tries.append(({"device_id": g[0]}, g[1]))
+        tries.append(({"performance_preference": "high_performance", "device_filter": "gpu"}, "karta graficzna"))
+    for opts, name in tries:
         try:
-            s = ort.InferenceSession(path, opts, providers=providers)
-            return s, s.get_providers()[0] != "CPUExecutionProvider"
-        except Exception:
-            continue
-    raise RuntimeError("Nie udało się uruchomić modelu.")
+            s = ort.InferenceSession(path, _opts(), providers=[("DmlExecutionProvider", opts), "CPUExecutionProvider"])
+            if s.get_providers()[0] != "DmlExecutionProvider":
+                continue
+            if test_input is not None:
+                s.run(None, test_input)
+            log(f"Używam: {name} ({opts})")
+            return s, name
+        except Exception as ex:
+            log(f"DirectML {opts} nie działa: {ex!r}")
+    s = ort.InferenceSession(path, _opts(cpu=True), providers=["CPUExecutionProvider"])
+    log("Używam: procesor")
+    return s, "procesor"
 
 
 # ---------------------------------------------------------------- BS-Roformer
@@ -211,9 +297,11 @@ class RoformerSeparator:
     N_FFT = 2048
     HOP = 441
 
-    def __init__(self):
-        self.session, self.gpu = _session(model_path("roformer"))
-        self.device = "karta graficzna" if self.gpu else "procesor"
+    def __init__(self, key):
+        test = {"x": np.zeros((1, 21, 4100), np.float32)}
+        self.session, self.device = _session(model_path(key), test)
+        self.key = key
+        self.gpu = self.device != "procesor"
         # Karta: kawałki 8 s jak w oryginale. Procesor: 4 s, żeby nie zapchać pamięci.
         self.chunk = 352800 if self.gpu else 176400
 
@@ -228,26 +316,24 @@ class RoformerSeparator:
         return istft(out, self.N_FFT, self.HOP, audio.shape[1])
 
     def vocals(self, mix, high_quality=False, progress=None, cancel=None):
-        overlap = 4 if high_quality else 2
-        try:
-            return overlap_add(mix, self.chunk, overlap, self._chunk, progress, cancel)
-        except Anulowano:
-            raise
-        except Exception:
-            if not self.gpu:
+        while True:
+            # Przenikanie ~1,3 s (normalnie) albo pół kawałka (Dokładniej).
+            border = self.chunk // 2 if high_quality else self.chunk // 6
+            try:
+                return overlap_add(mix, self.chunk, border, self._chunk, progress, cancel)
+            except Anulowano:
                 raise
-            # Karta graficzna nie dała rady (np. za mało pamięci) → procesor.
-            import onnxruntime as ort
-            opts = ort.SessionOptions()
-            opts.log_severity_level = 3
-            opts.enable_mem_pattern = False
-            opts.enable_cpu_mem_arena = False
-            self.session = ort.InferenceSession(model_path("roformer"), opts,
-                                                providers=["CPUExecutionProvider"])
-            self.gpu = False
-            self.device = "procesor"
-            self.chunk = 176400
-            return overlap_add(mix, self.chunk, overlap, self._chunk, progress, cancel)
+            except Exception as ex:
+                log(f"Błąd przy liczeniu ({self.device}, kawałek {self.chunk}): {ex!r}")
+                if not self.gpu:
+                    raise
+                if self.chunk > 132300:
+                    self.chunk = 132300   # mniejsze kawałki – mniej pamięci karty
+                    continue
+                import onnxruntime as ort
+                self.session = ort.InferenceSession(model_path(self.key), _opts(cpu=True),
+                                                    providers=["CPUExecutionProvider"])
+                self.gpu, self.device, self.chunk = False, "procesor", 176400
 
 
 # ---------------------------------------------------------------- MDX-Net
@@ -260,8 +346,7 @@ class MdxSeparator:
     COMPENSATE = 1.021
 
     def __init__(self):
-        self.session, gpu = _session(model_path("mdx"))
-        self.device = "karta graficzna" if gpu else "procesor"
+        self.session, self.device = _session(model_path("mdx"))
         self.name = self.session.get_inputs()[0].name
 
     def _chunk(self, audio, denoise):
@@ -297,8 +382,15 @@ class MdxSeparator:
         return np.concatenate(out, axis=1)[:, :n] * self.COMPENSATE * peak
 
 
+def resolve_model(choice):
+    """Wybór użytkownika → konkretny plik modelu dla tego komputera."""
+    if choice == "roformer":
+        return "roformer16" if gpu_available() else "roformer"
+    return choice
+
+
 def make_separator(key):
-    return RoformerSeparator() if key == "roformer" else MdxSeparator()
+    return RoformerSeparator(key) if key.startswith("roformer") else MdxSeparator()
 
 
 def separate_file(sep, path, out_dir, want_vocals=True, want_instr=True,
@@ -323,7 +415,7 @@ def separate_file(sep, path, out_dir, want_vocals=True, want_instr=True,
 
 if __name__ == "__main__":
     # Tryb z wiersza poleceń: python engine.py [roformer|mdx] utwór.mp3 [folder_wyjściowy]
-    key, src = sys.argv[1], sys.argv[2]
+    key, src = resolve_model(sys.argv[1]), sys.argv[2]
     if not model_ready(key):
         download_model(key, lambda f, t: print(t, end="\r"))
         print()

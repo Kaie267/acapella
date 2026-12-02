@@ -38,6 +38,8 @@ def load(ckpt, cfg):
 if __name__ == "__main__":
     ckpt, cfg, out = sys.argv[1:4]
     model, conf = load(ckpt, cfg)
+    if "--fp16" in sys.argv:
+        model = model.half()
     a = conf["audio"]
     T = a["chunk_size"] // conf["model"]["stft_hop_length"] + 1
     D = 1025 * 2 * 2

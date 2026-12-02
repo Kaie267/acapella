@@ -23,6 +23,7 @@ jobs:
         run: |
           curl -sL -o bsr317.ckpt https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/model_bs_roformer_ep_317_sdr_12.9755.ckpt
           python export_bsr.py bsr317.ckpt bsr317.yaml bs_roformer_317.onnx
+          python export_bsr.py bsr317.ckpt bsr317.yaml bs_roformer_317_fp16.onnx --fp16
           ls -la
       - name: Publikacja modelu
         uses: softprops/action-gh-release@v2
@@ -31,5 +32,7 @@ jobs:
           name: Modele (nie pobieraj ręcznie)
           make_latest: false
           prerelease: true
-          files: tools/bs_roformer_317.onnx
+          files: |
+            tools/bs_roformer_317.onnx
+            tools/bs_roformer_317_fp16.onnx
           body: Plik modelu, który program Acapella pobiera sam przy pierwszym użyciu.

@@ -16,7 +16,7 @@ try:
 except Exception:
     HAS_DND = False
 
-VERSION = "1.1"
+VERSION = "1.2"
 AUDIO_EXT = (".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wma",
              ".aiff", ".aif", ".mp4", ".mkv", ".webm", ".mov")
 
@@ -208,7 +208,7 @@ class App:
         post = self.q.put
         cancel = lambda: self.cancel_flag
         try:
-            key = self.v_model.get()
+            key = engine.resolve_model(self.v_model.get())
             if not engine.model_ready(key):
                 engine.download_model(key, lambda f, t: post(("p", f, t)), cancel)
             if key not in self.separators:
@@ -219,10 +219,9 @@ class App:
             for i, path in enumerate(self.files):
                 name = os.path.basename(path)
                 prefix = f"[{i + 1}/{total}] " if total > 1 else ""
-                label = f"{prefix}{name} – liczy {sep.device}"
 
-                def prog(f, t, i=i, label=label):
-                    post(("p", (i + f) / total, t or f"{label}… {int(f * 100)}%"))
+                def prog(f, t, i=i, prefix=prefix, name=name):
+                    post(("p", (i + f) / total, t or f"{prefix}{name} – liczy: {sep.device}… {int(f * 100)}%"))
 
                 out_dir = self.out_dir or os.path.dirname(path)
                 saved = engine.separate_file(
@@ -272,7 +271,8 @@ def selftest(out):
     """Sprawdzenie zbudowanego .exe (używane przy budowaniu na GitHubie)."""
     import numpy as np
     import onnxruntime as ort
-    lines = [f"providers={ort.get_available_providers()}", f"dnd={HAS_DND}"]
+    lines = [f"providers={ort.get_available_providers()}", f"dnd={HAS_DND}",
+             f"gpus={engine.list_gpus()}", f"model={engine.resolve_model('roformer')}"]
     tmp = os.path.join(os.path.dirname(out), "selftest.wav")
     engine.save_wav(tmp, np.random.randn(2, 44100).astype(np.float32) * 0.1)
     lines.append(f"audio={engine.load_audio(tmp).shape}")

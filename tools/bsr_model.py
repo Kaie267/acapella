@@ -15,7 +15,9 @@ class RMSNorm(nn.Module):
         self.gamma = nn.Parameter(torch.ones(dim))
 
     def forward(self, x):
-        return F.normalize(x, dim=-1) * self.scale * self.gamma
+        # liczone w fp32 nawet w modelu fp16 (suma kwadratów łatwo przekracza zakres fp16)
+        xf = x.float()
+        return (F.normalize(xf, dim=-1) * self.scale * self.gamma.float()).to(x.dtype)
 
 
 class Rotary(nn.Module):
@@ -29,9 +31,9 @@ class Rotary(nn.Module):
     def forward(self, x):  # x: (b, h, n, d)
         n = x.shape[-2]
         t = torch.arange(n, dtype=torch.float32, device=x.device)
-        f = t[:, None] * self.freqs[None, :]            # (n, d/2)
+        f = t[:, None] * self.freqs.float()[None, :]            # (n, d/2)
         f = torch.stack((f, f), dim=-1).reshape(n, self.freqs.shape[0] * 2)  # (n, d)
-        cos, sin = f.cos(), f.sin()
+        cos, sin = f.cos().to(x.dtype), f.sin().to(x.dtype)
         d = x.shape[-1]
         x2 = x.reshape(x.shape[0], x.shape[1], x.shape[2], d // 2, 2)
         rot = torch.stack((-x2[..., 1], x2[..., 0]), dim=-1).reshape(x.shape[0], x.shape[1], x.shape[2], d)
@@ -146,6 +148,7 @@ class BSRoformerCore(nn.Module):
         self.mask_estimators = nn.ModuleList([MaskEstimator(dim, dims_in, mask_estimator_depth)])
 
     def forward(self, x):
+        x = x.to(self.final_norm.gamma.dtype)
         x = self.band_split(x)                      # (b, t, f, d)
         b, t, f, d = x.shape
         for time_t, freq_t in self.layers:
@@ -155,4 +158,4 @@ class BSRoformerCore(nn.Module):
             x = freq_t(x)
             x = x.reshape(b, t, f, d)
         x = self.final_norm(x)
-        return self.mask_estimators[0](x)
+        return self.mask_estimators[0](x).float()
