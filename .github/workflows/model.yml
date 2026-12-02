@@ -1,0 +1,35 @@
+name: Przygotuj model BS-Roformer
+
+on:
+  push:
+    paths: ["tools/**", ".github/workflows/model.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  model:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Biblioteki
+        run: pip install torch --index-url https://download.pytorch.org/whl/cpu && pip install onnx pyyaml
+      - name: Pobranie wag i eksport do ONNX
+        working-directory: tools
+        run: |
+          curl -sL -o bsr317.ckpt https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/model_bs_roformer_ep_317_sdr_12.9755.ckpt
+          python export_bsr.py bsr317.ckpt bsr317.yaml bs_roformer_317.onnx
+          ls -la
+      - name: Publikacja modelu
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: modele
+          name: Modele (nie pobieraj ręcznie)
+          make_latest: false
+          prerelease: true
+          files: tools/bs_roformer_317.onnx
+          body: Plik modelu, który program Acapella pobiera sam przy pierwszym użyciu.

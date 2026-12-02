@@ -30,7 +30,7 @@ jobs:
       - name: Test silnika (pobranie modelu + rozdzielenie próbki)
         run: |
           python -c "import numpy as np, engine; engine.save_wav('probka.wav', (np.random.randn(2, 44100*8)*0.1).astype('float32'))"
-          python engine.py probka.wav
+          python engine.py mdx probka.wav
 
       - name: Budowanie .exe
         run: >

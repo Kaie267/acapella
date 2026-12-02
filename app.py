@@ -16,7 +16,7 @@ try:
 except Exception:
     HAS_DND = False
 
-VERSION = "1.0"
+VERSION = "1.1"
 AUDIO_EXT = (".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wma",
              ".aiff", ".aif", ".mp4", ".mkv", ".webm", ".mov")
 
@@ -38,11 +38,11 @@ class App:
         self.worker = None
         self.cancel_flag = False
         self.last_saved = []
-        self.separator = None
+        self.separators = {}
 
         root.title("Acapella")
         root.configure(bg=BG)
-        root.geometry("560x560")
+        root.geometry("560x660")
         root.minsize(480, 480)
 
         style = ttk.Style()
@@ -81,6 +81,14 @@ class App:
         self.v_voc = tk.BooleanVar(value=True)
         self.v_ins = tk.BooleanVar(value=True)
         self.v_hq = tk.BooleanVar(value=False)
+        self.v_model = tk.StringVar(value="roformer")
+        style.configure("TRadiobutton", background=CARD, foreground=TEXT, font=(FONT, 10))
+        tk.Label(opts, text="Model", bg=CARD, fg=MUTED, font=(FONT, 9)).pack(anchor="w")
+        ttk.Radiobutton(opts, text="Najlepsza jakość – BS-Roformer (wolniejszy)", value="roformer",
+                        variable=self.v_model).pack(anchor="w")
+        ttk.Radiobutton(opts, text="Szybko – MDX-Net (gorsza jakość)", value="mdx",
+                        variable=self.v_model).pack(anchor="w")
+        tk.Frame(opts, bg=BORDER, height=1).pack(fill="x", pady=8)
         ttk.Checkbutton(opts, text="Acapella (sam wokal)", variable=self.v_voc).pack(anchor="w")
         ttk.Checkbutton(opts, text="Podkład (bez wokalu)", variable=self.v_ins).pack(anchor="w")
         ttk.Checkbutton(opts, text="Dokładniej – czystszy wynik, ale 2× dłużej", variable=self.v_hq).pack(anchor="w")
@@ -200,23 +208,25 @@ class App:
         post = self.q.put
         cancel = lambda: self.cancel_flag
         try:
-            if not engine.model_ready():
-                engine.download_model(lambda f, t: post(("p", f, t)), cancel)
-            if self.separator is None:
+            key = self.v_model.get()
+            if not engine.model_ready(key):
+                engine.download_model(key, lambda f, t: post(("p", f, t)), cancel)
+            if key not in self.separators:
                 post(("p", 0, "Uruchamianie modelu…"))
-                self.separator = engine.Separator()
+                self.separators[key] = engine.make_separator(key)
+            sep = self.separators[key]
             total = len(self.files)
             for i, path in enumerate(self.files):
                 name = os.path.basename(path)
                 prefix = f"[{i + 1}/{total}] " if total > 1 else ""
-                label = f"{prefix}{name} – liczy {self.separator.device}"
+                label = f"{prefix}{name} – liczy {sep.device}"
 
                 def prog(f, t, i=i, label=label):
                     post(("p", (i + f) / total, t or f"{label}… {int(f * 100)}%"))
 
                 out_dir = self.out_dir or os.path.dirname(path)
                 saved = engine.separate_file(
-                    self.separator, path, out_dir,
+                    sep, path, out_dir,
                     want_vocals=self.v_voc.get(), want_instr=self.v_ins.get(),
                     high_quality=self.v_hq.get(), progress=prog, cancel=cancel,
                 )

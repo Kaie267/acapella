@@ -1,4 +1,4 @@
-"""Silnik rozdzielania wokalu od podkładu (MDX-Net / UVR, model ONNX)."""
+"""Silnik rozdzielania wokalu od podkładu (modele ONNX z ekosystemu UVR)."""
 
 import os
 import ssl
@@ -9,22 +9,28 @@ import numpy as np
 
 SAMPLE_RATE = 44100
 
-# Model UVR-MDX-NET-Voc_FT – ten sam, którego używa Ultimate Vocal Remover.
-MODEL_NAME = "UVR-MDX-NET-Voc_FT.onnx"
-MODEL_URL = (
-    "https://github.com/TRvlvr/model_repo/releases/download/"
-    "all_public_uvr_models/UVR-MDX-NET-Voc_FT.onnx"
-)
-MODEL_SIZE = 66_762_490
-N_FFT = 7680
-HOP = 1024
-DIM_F = 3072
-DIM_T = 256
-COMPENSATE = 1.021
-
 
 class Anulowano(Exception):
     pass
+
+
+# ---------------------------------------------------------------- modele
+
+MODELS = {
+    # BS-Roformer (viperx, ep 317) – obecnie jeden z najlepszych modeli do wokalu.
+    "roformer": {
+        "label": "Najlepsza jakość (BS-Roformer)",
+        "file": "bs_roformer_317.onnx",
+        "url": "https://github.com/Kaie267/acapella/releases/download/modele/bs_roformer_317.onnx",
+    },
+    # MDX-Net Voc_FT – starszy, ale dużo szybszy.
+    "mdx": {
+        "label": "Szybko (MDX-Net)",
+        "file": "UVR-MDX-NET-Voc_FT.onnx",
+        "url": "https://github.com/TRvlvr/model_repo/releases/download/"
+               "all_public_uvr_models/UVR-MDX-NET-Voc_FT.onnx",
+    },
+}
 
 
 def app_dir():
@@ -34,18 +40,17 @@ def app_dir():
     return d
 
 
-def model_path():
-    return os.path.join(app_dir(), "models", MODEL_NAME)
+def model_path(key):
+    return os.path.join(app_dir(), "models", MODELS[key]["file"])
 
 
-def model_ready():
-    p = model_path()
-    return os.path.exists(p) and os.path.getsize(p) == MODEL_SIZE
+def model_ready(key):
+    p = model_path(key)
+    return os.path.exists(p) and os.path.exists(p + ".ok")
 
 
-def download_model(progress=None, cancel=None):
-    """Pobiera model (ok. 64 MB) – tylko za pierwszym razem."""
-    dst = model_path()
+def download_model(key, progress=None, cancel=None):
+    dst = model_path(key)
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     tmp = dst + ".part"
     try:
@@ -53,24 +58,26 @@ def download_model(progress=None, cancel=None):
         ctx = ssl.create_default_context(cafile=certifi.where())
     except Exception:
         ctx = ssl.create_default_context()
-    req = urllib.request.Request(MODEL_URL, headers={"User-Agent": "Acapella"})
+    req = urllib.request.Request(MODELS[key]["url"], headers={"User-Agent": "Acapella"})
     with urllib.request.urlopen(req, context=ctx, timeout=60) as r, open(tmp, "wb") as f:
-        total = int(r.headers.get("Content-Length") or MODEL_SIZE)
+        total = int(r.headers.get("Content-Length") or 0)
         done = 0
         while True:
             if cancel and cancel():
                 raise Anulowano()
-            buf = r.read(1 << 16)
+            buf = r.read(1 << 18)
             if not buf:
                 break
             f.write(buf)
             done += len(buf)
-            if progress:
-                progress(done / total, f"Pobieranie modelu… {done / 1e6:.0f} / {total / 1e6:.0f} MB")
-    if os.path.getsize(tmp) != MODEL_SIZE:
+            if progress and total:
+                progress(done / total,
+                         f"Pobieranie modelu (tylko za pierwszym razem)… {done / 1e6:.0f} / {total / 1e6:.0f} MB")
+    if total and os.path.getsize(tmp) != total:
         os.remove(tmp)
         raise RuntimeError("Model pobrał się niekompletnie. Spróbuj jeszcze raz.")
     os.replace(tmp, dst)
+    open(dst + ".ok", "w").close()
 
 
 # ---------------------------------------------------------------- audio I/O
@@ -103,108 +110,195 @@ def save_wav(path, audio):
 
 # ---------------------------------------------------------------- STFT
 
-_WINDOW = (0.5 - 0.5 * np.cos(2 * np.pi * np.arange(N_FFT) / N_FFT)).astype(np.float32)
+def _hann(n):
+    return (0.5 - 0.5 * np.cos(2 * np.pi * np.arange(n) / n)).astype(np.float32)
 
 
-def _stft(x):
-    """x: (C, L) → (C, n_fft//2+1, T) zespolone, jak torch.stft(center=True)."""
-    pad = N_FFT // 2
+def stft(x, n_fft, hop):
+    """x: (C, L) → (C, T, F) zespolone, jak torch.stft(center=True, hann)."""
+    w = _hann(n_fft)
+    pad = n_fft // 2
     x = np.pad(x, ((0, 0), (pad, pad)), mode="reflect")
-    n_frames = 1 + (x.shape[1] - N_FFT) // HOP
-    idx = np.arange(N_FFT)[None, :] + HOP * np.arange(n_frames)[:, None]
-    frames = x[:, idx] * _WINDOW  # (C, T, n_fft)
-    return np.fft.rfft(frames, axis=-1).transpose(0, 2, 1)
+    n_frames = 1 + (x.shape[1] - n_fft) // hop
+    idx = np.arange(n_fft)[None, :] + hop * np.arange(n_frames)[:, None]
+    return np.fft.rfft(x[:, idx] * w, axis=-1).astype(np.complex64)
 
 
-def _istft(spec, length):
-    """spec: (C, n_fft//2+1, T) → (C, length)."""
-    frames = np.fft.irfft(spec.transpose(0, 2, 1), n=N_FFT, axis=-1) * _WINDOW
+def istft(spec, n_fft, hop, length):
+    """spec: (C, T, F) → (C, length)."""
+    w = _hann(n_fft)
+    frames = np.fft.irfft(spec, n=n_fft, axis=-1).astype(np.float32) * w
     c, t, _ = frames.shape
-    total = N_FFT + HOP * (t - 1)
-    out = np.zeros((c, total), dtype=np.float64)
-    norm = np.zeros(total, dtype=np.float64)
-    w2 = _WINDOW.astype(np.float64) ** 2
+    total = n_fft + hop * (t - 1)
+    out = np.zeros((c, total), dtype=np.float32)
+    norm = np.zeros(total, dtype=np.float32)
+    w2 = w ** 2
     for i in range(t):
-        s = i * HOP
-        out[:, s:s + N_FFT] += frames[:, i]
-        norm[s:s + N_FFT] += w2
-    norm[norm < 1e-11] = 1.0
+        s = i * hop
+        out[:, s:s + n_fft] += frames[:, i]
+        norm[s:s + n_fft] += w2
+    norm[norm < 1e-8] = 1.0
     out /= norm
-    pad = N_FFT // 2
-    return out[:, pad:pad + length].astype(np.float32)
+    pad = n_fft // 2
+    return out[:, pad:pad + length]
 
 
-def _to_model(spec):
-    """(2, F, T) zespolone → (1, 4, DIM_F, T): [L_re, L_im, R_re, R_im]."""
-    s = spec[:, :DIM_F, :]
-    x = np.stack([s.real, s.imag], axis=1).reshape(1, 4, DIM_F, s.shape[-1])
-    x[:, :, :3, :] = 0.0
-    return x.astype(np.float32)
+def overlap_add(mix, chunk, overlap, fn, progress=None, cancel=None):
+    """Dzieli utwór na zachodzące na siebie kawałki i łączy je płynnym przenikaniem."""
+    step = chunk // overlap
+    border = chunk - step
+    n = mix.shape[1]
+    mode = "reflect" if n > border + 1 else "constant"
+    mixp = np.pad(mix, ((0, 0), (border, border)), mode=mode)
+    L = mixp.shape[1]
+    res = np.zeros_like(mixp)
+    cnt = np.zeros(L, np.float32)
+    fade = np.ones(chunk, np.float32)
+    fade[:border] = np.linspace(0, 1, border, dtype=np.float32)
+    fade[-border:] = np.linspace(1, 0, border, dtype=np.float32)
+    starts = list(range(0, L - border, step)) or [0]
+    for k, i in enumerate(starts):
+        if cancel and cancel():
+            raise Anulowano()
+        part = mixp[:, i:i + chunk]
+        ln = part.shape[1]
+        if ln < chunk:
+            part = np.pad(part, ((0, 0), (0, chunk - ln)))
+        w = fade.copy()
+        if k == 0:
+            w[:border] = 1
+        if k == len(starts) - 1:
+            w[-border:] = 1
+        out = fn(part)
+        res[:, i:i + ln] += out[:, :ln] * w[:ln]
+        cnt[i:i + ln] += w[:ln]
+        if progress:
+            progress((k + 1) / len(starts), None)
+    cnt[cnt < 1e-6] = 1.0
+    return (res / cnt)[:, border:border + n]
 
 
-def _from_model(x):
-    """(1, 4, DIM_F, T) → (2, n_fft//2+1, T) zespolone."""
-    x = x.reshape(2, 2, DIM_F, -1)
-    spec = x[:, 0] + 1j * x[:, 1]
-    full = np.zeros((2, N_FFT // 2 + 1, spec.shape[-1]), dtype=np.complex64)
-    full[:, :DIM_F] = spec
-    return full
+# ---------------------------------------------------------------- sesja ONNX
 
+def _session(path):
+    import onnxruntime as ort
 
-# ---------------------------------------------------------------- model
-
-class Separator:
-    def __init__(self):
-        import onnxruntime as ort
-
+    available = ort.get_available_providers()
+    tries = []
+    if "DmlExecutionProvider" in available:
+        tries.append(["DmlExecutionProvider", "CPUExecutionProvider"])
+    if "CUDAExecutionProvider" in available:
+        tries.append(["CUDAExecutionProvider", "CPUExecutionProvider"])
+    tries.append(["CPUExecutionProvider"])
+    for providers in tries:
         opts = ort.SessionOptions()
         opts.log_severity_level = 3
-        available = ort.get_available_providers()
-        providers = []
-        if "DmlExecutionProvider" in available:
-            opts.enable_mem_pattern = False
-            opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-            providers.append("DmlExecutionProvider")
-        if "CUDAExecutionProvider" in available:
-            providers.append("CUDAExecutionProvider")
-        providers.append("CPUExecutionProvider")
+        opts.enable_mem_pattern = False
+        opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        if providers[0] == "CPUExecutionProvider":
+            opts.enable_cpu_mem_arena = False
         try:
-            self.session = ort.InferenceSession(model_path(), opts, providers=providers)
+            s = ort.InferenceSession(path, opts, providers=providers)
+            return s, s.get_providers()[0] != "CPUExecutionProvider"
         except Exception:
-            self.session = ort.InferenceSession(
-                model_path(), ort.SessionOptions(), providers=["CPUExecutionProvider"]
-            )
-        used = self.session.get_providers()[0]
-        self.device = "karta graficzna" if used != "CPUExecutionProvider" else "procesor"
-        self.input_name = self.session.get_inputs()[0].name
+            continue
+    raise RuntimeError("Nie udało się uruchomić modelu.")
 
-    def _run(self, x):
-        return self.session.run(None, {self.input_name: x})[0]
+
+# ---------------------------------------------------------------- BS-Roformer
+
+class RoformerSeparator:
+    N_FFT = 2048
+    HOP = 441
+
+    def __init__(self):
+        self.session, self.gpu = _session(model_path("roformer"))
+        self.device = "karta graficzna" if self.gpu else "procesor"
+        # Karta: kawałki 8 s jak w oryginale. Procesor: 4 s, żeby nie zapchać pamięci.
+        self.chunk = 352800 if self.gpu else 176400
+
+    def _chunk(self, audio):
+        s = stft(audio, self.N_FFT, self.HOP)            # (S, T, F)
+        S, T, F = s.shape
+        x = np.stack([s.real, s.imag], -1).transpose(1, 2, 0, 3).reshape(1, T, F * S * 2)
+        m = self.session.run(None, {"x": x.astype(np.float32)})[0].reshape(T, F, S, 2)
+        m = (m[..., 0] + 1j * m[..., 1]).transpose(2, 0, 1)
+        out = s * m
+        out[:, :, 0] = 0
+        return istft(out, self.N_FFT, self.HOP, audio.shape[1])
 
     def vocals(self, mix, high_quality=False, progress=None, cancel=None):
-        """mix: (2, N) → wokal (2, N)."""
-        chunk = HOP * (DIM_T - 1)
-        trim = N_FFT // 2
+        overlap = 4 if high_quality else 2
+        try:
+            return overlap_add(mix, self.chunk, overlap, self._chunk, progress, cancel)
+        except Anulowano:
+            raise
+        except Exception:
+            if not self.gpu:
+                raise
+            # Karta graficzna nie dała rady (np. za mało pamięci) → procesor.
+            import onnxruntime as ort
+            opts = ort.SessionOptions()
+            opts.log_severity_level = 3
+            opts.enable_mem_pattern = False
+            opts.enable_cpu_mem_arena = False
+            self.session = ort.InferenceSession(model_path("roformer"), opts,
+                                                providers=["CPUExecutionProvider"])
+            self.gpu = False
+            self.device = "procesor"
+            self.chunk = 176400
+            return overlap_add(mix, self.chunk, overlap, self._chunk, progress, cancel)
+
+
+# ---------------------------------------------------------------- MDX-Net
+
+class MdxSeparator:
+    N_FFT = 7680
+    HOP = 1024
+    DIM_F = 3072
+    DIM_T = 256
+    COMPENSATE = 1.021
+
+    def __init__(self):
+        self.session, gpu = _session(model_path("mdx"))
+        self.device = "karta graficzna" if gpu else "procesor"
+        self.name = self.session.get_inputs()[0].name
+
+    def _chunk(self, audio, denoise):
+        s = stft(audio, self.N_FFT, self.HOP)[:, :, :self.DIM_F]   # (2, T, DIM_F)
+        x = np.stack([s.real, s.imag], 1).transpose(0, 1, 3, 2).reshape(1, 4, self.DIM_F, -1)
+        x = x.astype(np.float32)
+        x[:, :, :3, :] = 0
+        y = self.session.run(None, {self.name: x})[0]
+        if denoise:
+            y = 0.5 * y - 0.5 * self.session.run(None, {self.name: -x})[0]
+        y = y.reshape(2, 2, self.DIM_F, -1)
+        spec = (y[:, 0] + 1j * y[:, 1]).transpose(0, 2, 1)
+        full = np.zeros((2, spec.shape[1], self.N_FFT // 2 + 1), np.complex64)
+        full[:, :, :self.DIM_F] = spec
+        return istft(full, self.N_FFT, self.HOP, audio.shape[1])
+
+    def vocals(self, mix, high_quality=False, progress=None, cancel=None):
+        chunk = self.HOP * (self.DIM_T - 1)
+        trim = self.N_FFT // 2
         gen = chunk - 2 * trim
+        peak = float(np.abs(mix).max()) or 1.0
         n = mix.shape[1]
         pad = gen - n % gen
-        padded = np.concatenate(
-            [np.zeros((2, trim), np.float32), mix, np.zeros((2, pad + trim), np.float32)], axis=1
-        )
-        out = []
+        padded = np.pad(mix / peak, ((0, 0), (trim, pad + trim)))
         steps = list(range(0, n + pad, gen))
+        out = []
         for k, i in enumerate(steps):
             if cancel and cancel():
                 raise Anulowano()
-            x = _to_model(_stft(padded[:, i:i + chunk]))
-            y = self._run(x)
-            if high_quality:
-                y = 0.5 * y - 0.5 * self._run(-x)
-            wave = _istft(_from_model(y), chunk)
-            out.append(wave[:, trim:-trim])
+            out.append(self._chunk(padded[:, i:i + chunk], high_quality)[:, trim:-trim])
             if progress:
                 progress((k + 1) / len(steps), None)
-        return np.concatenate(out, axis=1)[:, :n] * COMPENSATE
+        return np.concatenate(out, axis=1)[:, :n] * self.COMPENSATE * peak
+
+
+def make_separator(key):
+    return RoformerSeparator() if key == "roformer" else MdxSeparator()
 
 
 def separate_file(sep, path, out_dir, want_vocals=True, want_instr=True,
@@ -213,8 +307,7 @@ def separate_file(sep, path, out_dir, want_vocals=True, want_instr=True,
     if progress:
         progress(0.0, "Wczytywanie pliku…")
     mix = load_audio(path)
-    peak = float(np.abs(mix).max()) or 1.0
-    vocals = sep.vocals(mix / peak, high_quality, progress, cancel) * peak
+    vocals = sep.vocals(mix, high_quality, progress, cancel)
     name = os.path.splitext(os.path.basename(path))[0]
     saved = []
     if want_vocals:
@@ -229,13 +322,13 @@ def separate_file(sep, path, out_dir, want_vocals=True, want_instr=True,
 
 
 if __name__ == "__main__":
-    # Tryb z wiersza poleceń: python engine.py utwór.mp3 [folder_wyjściowy]
-    if not model_ready():
-        download_model(lambda f, t: print(t, end="\r"))
+    # Tryb z wiersza poleceń: python engine.py [roformer|mdx] utwór.mp3 [folder_wyjściowy]
+    key, src = sys.argv[1], sys.argv[2]
+    if not model_ready(key):
+        download_model(key, lambda f, t: print(t, end="\r"))
         print()
-    s = Separator()
+    s = make_separator(key)
     print("Liczy:", s.device)
-    src = sys.argv[1]
-    dst = sys.argv[2] if len(sys.argv) > 2 else os.path.dirname(os.path.abspath(src))
+    dst = sys.argv[3] if len(sys.argv) > 3 else os.path.dirname(os.path.abspath(src))
     for f in separate_file(s, src, dst, progress=lambda f, t: print(f"{f * 100:5.1f}%", end="\r")):
         print("\nZapisano:", f)
